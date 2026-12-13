@@ -1,5 +1,0 @@
-flask
-flask-socketio
-python-docx
-eventlet
-gunicorn
