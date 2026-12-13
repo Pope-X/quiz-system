@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>主控 · 多手机抢答</title>
+<script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+<style>
+* { box-sizing: border-box; font-family: 'Segoe UI', Roboto, sans-serif; }
+body { background: #0f172a; color: #e2e8f0; margin: 0; padding: 20px; }
+h1 { text-align: center; color: #f1f5f9; margin: 0 0 16px; }
+.wrap { max-width: 1400px; margin: 0 auto; }
+.topbar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap;
+  background: #1e293b; padding: 12px 20px; border-radius: 60px; margin-bottom: 20px; }
+.topbar input[type=file] { color: #cbd5e1; }
+button { background: #3b82f6; border: none; color: #fff; padding: 10px 24px;
+  border-radius: 30px; font-weight: 700; cursor: pointer; font-size: 1rem; }
+button:hover:not(:disabled) { background: #2563eb; }
+button:disabled { background: #334155; opacity: .5; cursor: not-allowed; }
+button.reset { background: #475569; }
+button.skip { background: #b45309; }
+.status { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 20px; }
+.status > div { background: #1e293b; padding: 10px 24px; border-radius: 40px;
+  border-left: 6px solid #facc15; font-size: 1.05rem; }
+.status .winner { color: #facc15; font-weight: 700; }
+.grid { display: grid; grid-template-columns: 1fr 1.4fr; gap: 24px; }
+.panel { background: #1e293b; border-radius: 24px; padding: 20px; }
+.panel h2 { margin: 0 0 16px; font-size: 1.2rem; color: #cbd5e1; }
+.player-card { display: flex; align-items: center; gap: 12px;
+  background: #0b1220; padding: 10px 16px; border-radius: 40px; margin-bottom: 8px;
+  border: 1px solid #2d3a4e; }
+.player-card.winner { border-color: #facc15; background: #422006; }
+.player-card.buzzed { background: #1e3a8a; border-color: #3b82f6; }
+.player-card.wrong { opacity: .4; }
+.rank { width: 32px; font-weight: 700; color: #94a3b8; }
+.name { flex: 1; font-weight: 600; }
+.score { background: #2d3a4e; padding: 4px 14px; border-radius: 20px;
+  color: #facc15; font-weight: 800; }
+.qbox { background: #0b1220; padding: 24px; border-radius: 20px;
+  border-left: 10px solid #3b82f6; min-height: 130px; margin-bottom: 20px; }
+.qid { color: #64748b; font-size: .85rem; margin-bottom: 6px; }
+.qtext { font-size: 1.3rem; font-weight: 500; line-height: 1.5; }
+.opts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 16px; }
+.opt { background: #1e293b; border: 1px solid #334155; border-radius: 14px;
+  padding: 12px 16px; }
+.opt.correct { background: #14532d; border-color: #22c55e; }
+.opt.wrong { background: #7f1d1d; border-color: #ef4444; }
+.buzzinfo { background: #0b1220; padding: 12px 20px; border-radius: 40px;
+  color: #facc15; font-weight: 600; margin-bottom: 16px; }
+.timer { font-size: 2rem; font-weight: 800; color: #f97316;
+  text-align: center; padding: 10px; }
+.timer.active { color: #ef4444; animation: pulse .7s infinite; }
+@keyframes pulse { 50% { opacity: .6; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🎮 主控台 · 多手机抢答</h1>
+
+  <div class="topbar">
+    <span>📄 Word 题库:</span>
+    <input type="file" id="wordInput" accept=".docx">
+    <button id="startBtn">开始 / 重新开始</button>
+    <button id="nextBtn" disabled>下一题</button>
+    <button id="skipBtn" class="skip">跳过本题</button>
+    <button id="resetBtn" class="reset">完全重置</button>
+    <span id="uploadMsg" style="color:#22c55e;"></span>
+  </div>
+
+  <div class="status">
+    <div id="qCounter">第 0 / 0 题</div>
+    <div id="phaseInfo">状态: 等待导入</div>
+    <div class="winner" id="winnerInfo">🏆 等待胜者</div>
+  </div>
+
+  <div class="grid">
+    <div class="panel">
+      <h2>🏅 实时排名</h2>
+      <div id="playerList"></div>
+    </div>
+    <div class="panel">
+      <h2>📋 当前题目</h2>
+      <div class="qbox">
+        <div class="qid" id="qid">—</div>
+        <div class="qtext" id="qtext">导入 Word 题库后点击"开始"</div>
+        <div class="opts" id="opts"></div>
+      </div>
+      <div class="buzzinfo" id="buzzinfo">🔔 等待抢答</div>
+      <div class="timer" id="timer">--</div>
+    </div>
+  </div>
+</div>
+
+<script>
+const socket = io();
+let timerInterval = null;
+
+function render(s) {
+  document.getElementById('qCounter').textContent =
+    `第 ${s.current_index + (s.current_question ? 1 : 0)} / ${s.total} 题`;
+  const phaseMap = { idle:'等待开始', buzzing:'等待抢答', answering:'答题中', question_end:'本题结束' };
+  document.getElementById('phaseInfo').textContent = '状态: ' + (phaseMap[s.phase] || s.phase);
+
+  if (s.game_winner) {
+    const w = s.players.find(p => p.id === s.game_winner);
+    document.getElementById('winnerInfo').textContent = `🏆 胜者: 选手${w.id} (${w.score}分)`;
+  } else {
+    document.getElementById('winnerInfo').textContent = '🏆 等待胜者';
+  }
+
+  const pl = document.getElementById('playerList');
+  pl.innerHTML = '';
+  s.ranked.forEach((p, idx) => {
+    const wrong = s.wrong_this_q.includes(p.id);
+    const buzzed = s.buzzed_player === p.id;
+    const winner = p.score >= 100;
+    let cls = 'player-card';
+    if (winner) cls += ' winner';
+    if (buzzed) cls += ' buzzed';
+    if (wrong) cls += ' wrong';
+    pl.innerHTML += `
+      <div class="${cls}">
+        <div class="rank">#${idx+1}</div>
+        <div class="name">选手${p.id}</div>
+        <div class="score">${p.score}</div>
+      </div>`;
+  });
+
+  if (s.current_question) {
+    document.getElementById('qid').textContent = `#${String(s.current_index+1).padStart(3,'0')}`;
+    document.getElementById('qtext').textContent = s.current_question.q;
+    const letters = ['A','B','C','D'];
+    const optsEl = document.getElementById('opts');
+    optsEl.innerHTML = '';
+    s.current_question.opts.forEach((o, i) => {
+      optsEl.innerHTML += `<div class="opt"><b>${letters[i]}.</b> ${o}</div>`;
+    });
+  } else {
+    document.getElementById('qid').textContent = '—';
+    document.getElementById('qtext').textContent = '导入 Word 题库后点击"开始"';
+    document.getElementById('opts').innerHTML = '';
+  }
+
+  const bi = document.getElementById('buzzinfo');
+  if (s.phase === 'answering') bi.textContent = `⚡ 选手${s.buzzed_player} 抢答成功，5秒内作答...`;
+  else if (s.phase === 'question_end') bi.textContent = '✅ 本题结束，点击"下一题"继续';
+  else if (s.phase === 'buzzing') bi.textContent = '🔔 等待抢答（手机端点抢答）';
+  else bi.textContent = '💤 游戏未开始';
+
+  if (timerInterval) clearInterval(timerInterval);
+  const timerEl = document.getElementById('timer');
+  if (s.phase === 'answering' && s.answer_deadline) {
+    timerEl.classList.add('active');
+    const update = () => {
+      const left = s.answer_deadline - Date.now();
+      timerEl.textContent = left <= 0 ? '0.00s' : (left/1000).toFixed(2) + 's';
+    };
+    update();
+    timerInterval = setInterval(update, 50);
+  } else {
+    timerEl.classList.remove('active');
+    timerEl.textContent = '--';
+  }
+
+  document.getElementById('nextBtn').disabled = !(s.phase === 'question_end');
+  document.getElementById('skipBtn').disabled = !s.current_question;
+}
+
+socket.on('state', render);
+
+document.getElementById('wordInput').addEventListener('change', async (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const fd = new FormData();
+  fd.append('file', f);
+  const m = document.getElementById('uploadMsg');
+  m.textContent = '解析中...';
+  try {
+    const r = await fetch('/upload_word', { method: 'POST', body: fd });
+    const j = await r.json();
+    m.textContent = j.ok ? `✅ 导入成功，共 ${j.count} 题` : '❌ ' + j.msg;
+  } catch (err) { m.textContent = '❌ 上传失败'; }
+  e.target.value = '';
+});
+
+document.getElementById('startBtn').onclick = () => socket.emit('start_game', {});
+document.getElementById('nextBtn').onclick = () => socket.emit('next_question', {});
+document.getElementById('skipBtn').onclick = () => socket.emit('skip_question', {});
+document.getElementById('resetBtn').onclick = () => {
+  if (confirm('完全重置？')) socket.emit('reset_game', {});
+};
+</script>
+</body>
+</html>
