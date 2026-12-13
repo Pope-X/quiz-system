@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>选手抢答</title>
+<script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+<style>
+* { box-sizing: border-box; font-family: 'Segoe UI', Roboto, sans-serif;
+  -webkit-tap-highlight-color: transparent; }
+body { background: #0f172a; color: #e2e8f0; margin: 0; padding: 16px;
+  min-height: 100vh; }
+h2 { text-align: center; color: #f1f5f9; margin: 8px 0 16px; }
+.select-box { background: #1e293b; border-radius: 20px; padding: 20px; margin-bottom: 16px; }
+select { width: 100%; padding: 14px; font-size: 1.1rem; border-radius: 14px;
+  border: 1px solid #334155; background: #0b1220; color: #e2e8f0; }
+.btn { width: 100%; padding: 22px; font-size: 1.6rem; font-weight: 800;
+  border: none; border-radius: 20px; cursor: pointer; margin-top: 12px;
+  color: #fff; background: #3b82f6; transition: transform .08s; }
+.btn:active { transform: scale(.97); }
+.btn:disabled { background: #334155; opacity: .5; }
+.buzz-btn { background: #ef4444; padding: 40px 20px; font-size: 2rem;
+  border-radius: 30px; box-shadow: 0 0 30px rgba(239,68,68,.5); }
+.buzz-btn:disabled { background: #334155; box-shadow: none; }
+.info { background: #1e293b; border-radius: 16px; padding: 14px 18px;
+  margin-bottom: 12px; font-size: 1rem; }
+.info b { color: #facc15; }
+.opts { display: grid; gap: 10px; margin-top: 12px; }
+.opt { width: 100%; padding: 18px; font-size: 1.15rem; text-align: left;
+  background: #1e293b; border: 1px solid #334155; color: #e2e8f0;
+  border-radius: 16px; cursor: pointer; }
+.opt:active { background: #2d3a4e; }
+.opt:disabled { opacity: .4; }
+.opt.correct { background: #14532d; border-color: #22c55e; }
+.opt.wrong { background: #7f1d1d; border-color: #ef4444; }
+.timer { font-size: 2.4rem; font-weight: 800; color: #f97316;
+  text-align: center; margin: 10px 0; }
+.timer.active { color: #ef4444; }
+.msg { text-align: center; font-size: 1.1rem; color: #facc15;
+  min-height: 28px; margin: 8px 0; }
+.hide { display: none; }
+</style>
+</head>
+<body>
+<h2>🎯 选手抢答</h2>
+
+<div class="select-box" id="selectBox">
+  <div style="margin-bottom:8px;color:#cbd5e1;">请选择你的编号：</div>
+  <select id="playerSelect">
+    <option value="">-- 选择 --</option>
+  </select>
+</div>
+
+<div id="mainArea" class="hide">
+  <div class="info" id="myInfo">选手— · 0分</div>
+  <div class="info" id="qInfo">等待题目...</div>
+  <div class="msg" id="msg"></div>
+  <div class="timer" id="timer">--</div>
+  <button class="btn buzz-btn" id="buzzBtn" disabled>抢 答</button>
+  <div class="opts" id="opts"></div>
+</div>
+
+<script>
+const socket = io();
+let myId = null;
+let latestState = null;
+let timerInterval = null;
+
+const selectBox = document.getElementById('selectBox');
+const mainArea = document.getElementById('mainArea');
+const playerSelect = document.getElementById('playerSelect');
+const myInfo = document.getElementById('myInfo');
+const qInfo = document.getElementById('qInfo');
+const msg = document.getElementById('msg');
+const timerEl = document.getElementById('timer');
+const buzzBtn = document.getElementById('buzzBtn');
+const optsEl = document.getElementById('opts');
+
+for (let i = 1; i <= 10; i++) {
+  const o = document.createElement('option');
+  o.value = i; o.textContent = `选手 ${i}`;
+  playerSelect.appendChild(o);
+}
+
+playerSelect.onchange = () => {
+  if (!playerSelect.value) return;
+  myId = parseInt(playerSelect.value);
+  selectBox.classList.add('hide');
+  mainArea.classList.remove('hide');
+  if (latestState) render(latestState);
+};
+
+document.querySelector('h2').ondblclick = () => {
+  if (confirm('重新选择编号？')) {
+    myId = null;
+    selectBox.classList.remove('hide');
+    mainArea.classList.add('hide');
+    playerSelect.value = '';
+  }
+};
+
+buzzBtn.onclick = () => {
+  if (!myId) return;
+  socket.emit('buzz', { player_id: myId });
+  buzzBtn.disabled = true;
+  msg.textContent = '已发送抢答请求...';
+};
+
+function render(s) {
+  latestState = s;
+  if (!myId) return;
+  const me = s.players.find(p => p.id === myId);
+  if (!me) return;
+
+  myInfo.innerHTML = `选手 <b>${me.id}</b> · 当前 <b>${me.score}</b> 分` +
+    (me.score >= 100 ? ' 🏆' : '');
+
+  if (s.current_question) {
+    qInfo.textContent = `第${s.current_index+1}题 / 共${s.total}题`;
+    const letters = ['A','B','C','D'];
+    optsEl.innerHTML = '';
+    s.current_question.opts.forEach((o, i) => {
+      const btn = document.createElement('button');
+      btn.className = 'opt';
+      btn.textContent = `${letters[i]}. ${o}`;
+      btn.disabled = true;
+      btn.onclick = () => submitAnswer(i);
+      optsEl.appendChild(btn);
+    });
+  } else {
+    qInfo.textContent = '等待题目...';
+    optsEl.innerHTML = '';
+  }
+
+  const wrongThisQ = s.wrong_this_q.includes(myId);
+  const isWinner = me.score >= 100;
+  const alreadyBuzzed = s.buzzed_player !== null;
+  const phase = s.phase;
+
+  let canBuzz = false, reason = '';
+  if (!s.current_question) reason = '等待题目';
+  else if (isWinner) reason = '你已胜出';
+  else if (wrongThisQ) reason = '本题你已答错';
+  else if (alreadyBuzzed) reason = s.buzzed_player === myId ? '你已抢到，请作答' : '已被其他选手抢答';
+  else if (phase === 'buzzing') canBuzz = true;
+  else if (phase === 'question_end') reason = '本题已结束';
+  else if (phase === 'idle') reason = '等待开始';
+
+  buzzBtn.disabled = !canBuzz;
+  buzzBtn.textContent = canBuzz ? '⚡ 抢 答 ⚡' : (reason || '不可抢答');
+
+  const iAmBuzzed = (s.buzzed_player === myId) && (phase === 'answering');
+  document.querySelectorAll('.opt').forEach((btn, i) => {
+    btn.disabled = !iAmBuzzed;
+    btn.classList.remove('correct', 'wrong');
+  });
+  if (phase === 'question_end' && s.current_question) {
+    document.querySelectorAll('.opt').forEach((btn, i) => {
+      if (i === s.current_question.ans) btn.classList.add('correct');
+      btn.disabled = true;
+    });
+  }
+  if (wrongThisQ && s.current_question) {
+    document.querySelectorAll('.opt').forEach((btn) => {
+      btn.disabled = true;
+    });
+  }
+
+  if (timerInterval) clearInterval(timerInterval);
+  if (phase === 'answering' && s.answer_deadline) {
+    timerEl.classList.add('active');
+    const upd = () => {
+      const left = s.answer_deadline - Date.now();
+      timerEl.textContent = left <= 0 ? '0.00s' : (left/1000).toFixed(2)+'s';
+    };
+    upd();
+    timerInterval = setInterval(upd, 50);
+  } else {
+    timerEl.classList.remove('active');
+    timerEl.textContent = '--';
+  }
+
+  if (iAmBuzzed) msg.textContent = '⚡ 你抢到了！快速选择答案';
+  else if (wrongThisQ) msg.textContent = '❌ 本题你已答错，等待其他选手';
+  else if (s.buzzed_player && s.buzzed_player !== myId) msg.textContent = `选手${s.buzzed_player} 正在作答...`;
+  else if (phase === 'question_end') msg.textContent = '本题结束';
+  else if (phase === 'buzzing') msg.textContent = '准备抢答！';
+  else msg.textContent = '';
+}
+
+function submitAnswer(choice) {
+  if (!myId) return;
+  socket.emit('answer', { player_id: myId, choice: choice });
+  document.querySelectorAll('.opt').forEach(b => b.disabled = true);
+}
+
+socket.on('state', render);
+</script>
+</body>
+</html>
